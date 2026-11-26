@@ -221,13 +221,20 @@ static esp_err_t h_key(httpd_req_t *req)
             n++;
             p++;
         }
-        if (n < 1 || !keymap_set_macro(layer, code, mods, keys, n)) {
+        if (n < 1) {
             httpd_resp_set_status(req, "400 Bad Request");
             return httpd_resp_sendstr(req, "bad");
         }
+        if (!keymap_set_macro(layer, code, mods, keys, n)) {
+            httpd_resp_set_status(req, "500 Internal Server Error");
+            return httpd_resp_sendstr(req, "store");
+        }
         return httpd_resp_sendstr(req, "{\"ok\":true}");
     }
-    keymap_set(layer, code, (uint8_t)type, (uint8_t)arg, (uint8_t)arg2);
+    if (!keymap_set(layer, code, (uint8_t)type, (uint8_t)arg, (uint8_t)arg2)) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, "store");
+    }
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
 

@@ -509,7 +509,12 @@ function draw() {
 }
 
 async function post(url, obj) {
-  await fetch(url, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(obj)});
+  const r = await fetch(url, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(obj)});
+  if (!r.ok) {
+    alert("The board could not store that change. Try saving it again.");
+    return false;
+  }
+  return true;
 }
 async function loadMap() {
   const r = await fetch("/api/map");

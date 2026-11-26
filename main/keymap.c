@@ -517,21 +517,219 @@ static void pulse_task(void *arg)
     }
 }
 
-static void save_nvs(void)
+/* The whole map is 6 KB or more, and rewriting a blob that size needs a second
+ * copy in the 16 KB settings partition. That write failed, so the page kept
+ * the edit in RAM and a reboot loaded the old (or empty) map. Store only
+ * keys that are not plain pass-through, a few hundred bytes. */
+typedef struct {
+    uint8_t layer;
+    uint8_t code;
+    uint8_t type;
+    uint8_t arg;
+    uint8_t arg2;
+} saved_key_t;
+
+static void apply_saved(uint8_t layer, uint8_t code, uint8_t type, uint8_t arg, uint8_t arg2)
 {
-    nvs_handle_t h;
-    if (nvs_open("keymap", NVS_READWRITE, &h) != ESP_OK) {
+    if (layer >= KEYMAP_LAYERS) {
         return;
     }
-    esp_err_t err = nvs_set_blob(h, "map", s_map, sizeof(s_map));
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "map save failed: %s", esp_err_to_name(err));
+    s_map[layer][code].type = type;
+    s_map[layer][code].arg = arg;
+    s_map[layer][code].arg2 = arg2;
+}
+
+static void erase_key_ok(nvs_handle_t h, const char *key)
+{
+    esp_err_t err = nvs_erase_key(h, key);
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGW(TAG, "could not drop %s: %s", key, esp_err_to_name(err));
     }
-    nvs_set_u16(h, "tap", s_tap_ms);
-    nvs_set_u8(h, "host", s_host);
-    nvs_set_blob(h, "mac", s_macros, sizeof(s_macros));
-    nvs_commit(h);
+}
+
+static bool save_nvs(void)
+{
+    int n = 0;
+    for (int layer = 0; layer < KEYMAP_LAYERS; layer++) {
+        for (int code = 0; code < 256; code++) {
+            if (s_map[layer][code].type) {
+                n++;
+            }
+        }
+    }
+    saved_key_t *list = NULL;
+    if (n) {
+        list = calloc((size_t)n, sizeof(saved_key_t));
+        if (!list) {
+            ESP_LOGE(TAG, "keymap store ran out of memory");
+            return false;
+        }
+        int i = 0;
+        for (int layer = 0; layer < KEYMAP_LAYERS; layer++) {
+            for (int code = 0; code < 256; code++) {
+                if (!s_map[layer][code].type) {
+                    continue;
+                }
+                list[i].layer = (uint8_t)layer;
+                list[i].code = (uint8_t)code;
+                list[i].type = s_map[layer][code].type;
+                list[i].arg = s_map[layer][code].arg;
+                list[i].arg2 = s_map[layer][code].arg2;
+                i++;
+            }
+        }
+    }
+
+    nvs_handle_t h;
+    if (nvs_open("keymap", NVS_READWRITE, &h) != ESP_OK) {
+        free(list);
+        ESP_LOGE(TAG, "keymap store did not open");
+        return false;
+    }
+    /* Drop the old full-map blob first so the small record has room. */
+    erase_key_ok(h, "map");
+    for (int part = 0; part < 4; part++) {
+        char key[3] = {'k', (char)('0' + part), 0};
+        erase_key_ok(h, key);
+    }
+    esp_err_t err = nvs_commit(h);
     nvs_close(h);
+    if (err != ESP_OK) {
+        free(list);
+        ESP_LOGE(TAG, "keymap clear failed: %s", esp_err_to_name(err));
+        return false;
+    }
+
+    if (nvs_open("keymap", NVS_READWRITE, &h) != ESP_OK) {
+        free(list);
+        ESP_LOGE(TAG, "keymap store did not open");
+        return false;
+    }
+    bool ok = true;
+    int at = 0;
+    int part = 0;
+    while (at < n && part < 4) {
+        int take = n - at;
+        if (take > 500) {
+            take = 500;
+        }
+        size_t bytes = 2 + (size_t)take * 5;
+        uint8_t *buf = malloc(bytes);
+        if (!buf) {
+            ok = false;
+            break;
+        }
+        buf[0] = (uint8_t)(take & 0xff);
+        buf[1] = (uint8_t)((take >> 8) & 0xff);
+        for (int i = 0; i < take; i++) {
+            uint8_t *p = buf + 2 + i * 5;
+            p[0] = list[at + i].layer;
+            p[1] = list[at + i].code;
+            p[2] = list[at + i].type;
+            p[3] = list[at + i].arg;
+            p[4] = list[at + i].arg2;
+        }
+        char key[3] = {'k', (char)('0' + part), 0};
+        err = nvs_set_blob(h, key, buf, bytes);
+        free(buf);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "keymap store failed: %s", esp_err_to_name(err));
+            ok = false;
+            break;
+        }
+        at += take;
+        part++;
+    }
+    if (at < n) {
+        ok = false;
+    }
+    free(list);
+    if (nvs_set_u16(h, "tap", s_tap_ms) != ESP_OK || nvs_set_u8(h, "host", s_host) != ESP_OK ||
+        nvs_set_blob(h, "mac", s_macros, sizeof(s_macros)) != ESP_OK || nvs_commit(h) != ESP_OK) {
+        ok = false;
+    }
+    nvs_close(h);
+    if (ok) {
+        ESP_LOGI(TAG, "stored %d keys", n);
+    } else {
+        ESP_LOGE(TAG, "keymap was not stored");
+    }
+    return ok;
+}
+
+static void load_legacy_map(nvs_handle_t h)
+{
+    size_t sz = 0;
+    if (nvs_get_blob(h, "map", NULL, &sz) != ESP_OK || sz == 0 || sz > 8192) {
+        return;
+    }
+    int layers = 0;
+    int stride = 0;
+    if (sz == 4u * 256 * 3) {
+        layers = 4;
+        stride = 3;
+    } else if (sz == 8u * 256 * 3) {
+        layers = 8;
+        stride = 3;
+    } else if (sz == 4u * 256 * 4) {
+        layers = 4;
+        stride = 4;
+    } else if (sz == 8u * 256 * 4) {
+        layers = 8;
+        stride = 4;
+    } else {
+        ESP_LOGW(TAG, "saved map is %u bytes and was left unused", (unsigned)sz);
+        return;
+    }
+    uint8_t *raw = malloc(sz);
+    if (!raw) {
+        return;
+    }
+    size_t got = sz;
+    if (nvs_get_blob(h, "map", raw, &got) == ESP_OK && got == sz) {
+        for (int layer = 0; layer < layers; layer++) {
+            for (int code = 0; code < 256; code++) {
+                const uint8_t *p = raw + ((size_t)layer * 256 + code) * stride;
+                apply_saved((uint8_t)layer, (uint8_t)code, p[0], p[1], p[2]);
+            }
+        }
+        ESP_LOGI(TAG, "loaded the older layout (%u bytes)", (unsigned)sz);
+    }
+    free(raw);
+}
+
+static bool load_sparse(nvs_handle_t h)
+{
+    bool any = false;
+    for (int part = 0; part < 4; part++) {
+        char key[3] = {'k', (char)('0' + part), 0};
+        size_t sz = 0;
+        esp_err_t err = nvs_get_blob(h, key, NULL, &sz);
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            break;
+        }
+        if (err != ESP_OK || sz < 2 || (sz - 2) % 5 != 0) {
+            ESP_LOGW(TAG, "saved keys %s were skipped", key);
+            break;
+        }
+        uint8_t *raw = malloc(sz);
+        if (!raw) {
+            break;
+        }
+        size_t got = sz;
+        if (nvs_get_blob(h, key, raw, &got) == ESP_OK && got == sz) {
+            int count = raw[0] | (raw[1] << 8);
+            if ((size_t)(2 + count * 5) == sz) {
+                for (int i = 0; i < count; i++) {
+                    const uint8_t *p = raw + 2 + i * 5;
+                    apply_saved(p[0], p[1], p[2], p[3], p[4]);
+                }
+                any = true;
+            }
+        }
+        free(raw);
+    }
+    return any;
 }
 
 static void load_nvs(void)
@@ -540,15 +738,8 @@ static void load_nvs(void)
     if (nvs_open("keymap", NVS_READONLY, &h) != ESP_OK) {
         return;
     }
-    const size_t old4 = 4 * 256 * sizeof(action_t);
-    size_t sz = sizeof(s_map);
-    esp_err_t err = nvs_get_blob(h, "map", s_map, &sz);
-    if (err == ESP_ERR_NVS_INVALID_LENGTH && sz == old4) {
-        memset(s_map, 0, sizeof(s_map));
-        nvs_get_blob(h, "map", s_map, &sz);
-        ESP_LOGI(TAG, "kept the 4-layer map and added layers 4-7");
-    } else if (err != ESP_OK) {
-        memset(s_map, 0, sizeof(s_map));
+    if (!load_sparse(h)) {
+        load_legacy_map(h);
     }
     uint16_t tap = 200;
     if (nvs_get_u16(h, "tap", &tap) == ESP_OK && tap >= 50 && tap <= 1000) {
@@ -651,25 +842,26 @@ void keymap_on_report(const uint8_t report[8])
     }
 }
 
-void keymap_set(int layer, int code, uint8_t type, uint8_t arg, uint8_t arg2)
+bool keymap_set(int layer, int code, uint8_t type, uint8_t arg, uint8_t arg2)
 {
     if (layer < 0 || layer >= KEYMAP_LAYERS || code < 0 || code > 255) {
-        return;
+        return false;
     }
     if (type > ACT_MACRO || (type == ACT_DEAD && arg > 4) ||
         (type == ACT_MACRO && arg >= KEYMAP_MACROS)) {
-        return;
+        return false;
     }
     if ((type == ACT_LAYER_HOLD || type == ACT_LAYER_TOGGLE || type == ACT_LAYER_GOTO || type == ACT_TAP_LAYER) &&
         arg >= KEYMAP_LAYERS) {
-        return;
+        return false;
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_map[layer][code].type = type;
     s_map[layer][code].arg = arg;
     s_map[layer][code].arg2 = arg2;
-    save_nvs();
+    bool ok = save_nvs();
     xSemaphoreGive(s_lock);
+    return ok;
 }
 
 void keymap_reset(int layer)
@@ -739,9 +931,9 @@ bool keymap_set_macro(int layer, int code, const uint8_t *mod, const uint8_t *ke
     s_map[layer][code].type = ACT_MACRO;
     s_map[layer][code].arg = (uint8_t)slot;
     s_map[layer][code].arg2 = (uint8_t)n;
-    save_nvs();
+    bool ok = save_nvs();
     xSemaphoreGive(s_lock);
-    return true;
+    return ok;
 }
 
 void keymap_write_macros(char *dst, size_t n)
@@ -811,9 +1003,9 @@ bool keymap_load_macros(const char *hex)
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
     memcpy(s_macros, fresh, sizeof(s_macros));
-    save_nvs();
+    bool ok = save_nvs();
     xSemaphoreGive(s_lock);
-    return true;
+    return ok;
 }
 
 void keymap_set_host(uint8_t host)
@@ -901,10 +1093,10 @@ bool keymap_load_hex(const char *hex, int tap)
     if (tap >= 50 && tap <= 1000) {
         s_tap_ms = (uint16_t)tap;
     }
-    save_nvs();
+    bool ok = save_nvs();
     xSemaphoreGive(s_lock);
     free(fresh);
-    return true;
+    return ok;
 }
 
 void keymap_write_hex(char *dst, size_t n)

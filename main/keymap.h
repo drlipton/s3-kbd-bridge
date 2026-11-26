@@ -30,7 +30,7 @@ void keymap_init(void);
 void keymap_set_emit(keymap_emit_fn fn);
 void keymap_on_report(const uint8_t report[8]);
 
-void keymap_set(int layer, int code, uint8_t type, uint8_t arg, uint8_t arg2);
+bool keymap_set(int layer, int code, uint8_t type, uint8_t arg, uint8_t arg2);
 bool keymap_set_macro(int layer, int code, const uint8_t *mod, const uint8_t *key, int n);
 void keymap_write_macros(char *dst, size_t n);
 bool keymap_load_macros(const char *hex);
