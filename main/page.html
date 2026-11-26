@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S3 Key Bridge</title>
+<style>
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+body { margin: 0; font: 15px/1.4 system-ui, sans-serif; background: #16181d; color: #e7e9ee; }
+header { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; padding: 14px 18px; background: #1e2128; border-bottom: 1px solid #2c313a; }
+h1 { font-size: 16px; margin: 0; font-weight: 650; }
+.meta { color: #9aa3b2; font-size: 13px; }
+.pill { border-radius: 999px; padding: 2px 8px; background: #2a3140; }
+.pill.on { background: #1d4d36; color: #b6f0cf; }
+main { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 16px; padding: 16px; }
+@media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+.board { overflow-x: auto; padding-bottom: 8px; }
+.row { display: flex; gap: 4px; margin-bottom: 4px; }
+button.key, button.tab, button.go, button.mini { font: inherit; color: inherit; background: #2a2f3a; border: 1px solid #3a4150; border-radius: 6px; }
+button.key { height: 46px; min-width: 46px; padding: 2px 4px; display: flex; flex-direction: column; align-items: center; justify-content: center; cursor: pointer; }
+button.key small { color: #8b93a3; font-size: 10px; }
+button.key.sel { outline: 2px solid #7aa2f7; }
+button.key.custom { background: #243044; }
+button.key.block { background: #3a2428; }
+.tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.shape-row { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.shape-row label { margin: 0; }
+.shape-row select { width: auto; }
+.alpha { display: grid; grid-template-columns: repeat(60, 1fr); grid-auto-rows: 46px; gap: 4px; margin-bottom: 4px; min-width: 740px; }
+.alpha button.key { min-width: 0; height: auto; }
+.alpha button.key.enter-iso { clip-path: polygon(0 0, 100% 0, 100% 100%, 16.67% 100%, 16.67% 47.9%, 0 47.9%); }
+button.tab { padding: 6px 12px; cursor: pointer; }
+button.tab.on { background: #314056; border-color: #7aa2f7; }
+button.tab.live { box-shadow: inset 0 -2px 0 #7dcea0; }
+.panel { background: #1e2128; border: 1px solid #2c313a; border-radius: 10px; padding: 12px; }
+label { display: block; margin: 8px 0 4px; color: #9aa3b2; font-size: 12px; }
+select, input[type="number"], input[type="text"] { width: 100%; background: #12141a; color: inherit; border: 1px solid #3a4150; border-radius: 6px; padding: 6px; }
+input[type="file"] { width: 100%; font: inherit; color: inherit; }
+.mods { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 8px; font-size: 13px; }
+button.go { margin-top: 10px; padding: 8px 12px; cursor: pointer; background: #314056; }
+button.mini { padding: 4px 8px; cursor: pointer; }
+.dev { display: flex; justify-content: space-between; gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid #2c313a; }
+.help { color: #9aa3b2; font-size: 13px; }
+h2 { font-size: 13px; margin: 16px 0 6px; color: #c5cad3; }
+.chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.chips span { background: #12141a; border: 1px solid #3a4150; border-radius: 999px; padding: 1px 7px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>S3 Key Bridge</h1>
+  <span class="meta">Join Wi-Fi <b>S3-Key-Bridge</b>. The password starts as <b>keybridge</b>.</span>
+  <span id="st" class="meta"></span>
+</header>
+<main>
+  <section>
+    <div class="shape-row">
+      <label for="shape">Shape</label>
+      <select id="shape">
+        <option value="iso">ISO</option>
+        <option value="ansi">ANSI</option>
+      </select>
+      <span class="help">Picture only. ISO shows the key beside Enter and the key beside Left Shift.</span>
+    </div>
+    <div class="tabs" id="tabs"></div>
+    <div class="board" id="board"></div>
+  </section>
+  <aside class="panel">
+    <div id="edit">Select a key.</div>
+    <h2>Keyboard</h2>
+    <button class="go" id="scan">Scan for keyboards</button>
+    <div id="devs" class="help">BLE scan waits while this page is open, so the connection stays up. Press scan when the keyboard is in pairing mode.</div>
+    <p class="help">After 5 minutes with no keys the Bluetooth link drops so the keyboard can sleep. Press a key to wake it. That first press is not typed.</p>
+    <h2>Output</h2>
+    <label>Where keys are sent</label>
+    <select id="out">
+      <option value="auto">Automatic: USB if the cable is connected, otherwise Bluetooth</option>
+      <option value="usb">USB only</option>
+      <option value="ble">Bluetooth to the computer</option>
+    </select>
+    <p class="help">A wired keyboard in the other USB socket is read here and sent to the computer over Bluetooth. The programming socket can stay plugged in for power. That choice is made a few seconds after the board starts.</p>
+    <h2>Layout file</h2>
+    <button class="go" id="download">Download layout</button>
+    <label>Upload a layout file</label>
+    <input id="upload" type="file" accept="application/json,.json">
+    <h2>Setup Wi-Fi</h2>
+    <label>Password, 8–32 letters, numbers, . _ -</label>
+    <input id="pass" type="text" maxlength="32" autocomplete="off">
+    <button class="go" id="savePass">Change password</button>
+    <p class="help">Changing the password drops this connection. Rejoin S3-Key-Bridge with the new one.</p>
+    <h2>Computer layout</h2>
+    <label>How the computer turns key codes into letters</label>
+    <select id="host">
+      <option value="0">US</option>
+      <option value="1">US International</option>
+      <option value="2">Swedish</option>
+      <option value="3">German</option>
+    </select>
+    <p class="help">Dead keys use this. Plain US has no dead keys. Swedish, German, and US International do. Set the same layout in the computer.</p>
+    <h2>This layer</h2>
+    <label>Name</label>
+    <input id="layerName" type="text" maxlength="24" autocomplete="off">
+    <label>Fill with a layout</label>
+    <select id="preset">
+      <option value="">Choose…</option>
+      <option value="qwerty">US QWERTY</option>
+      <option value="dvorak">US Dvorak</option>
+      <option value="colemak">Colemak</option>
+      <option value="se">Swedish QWERTY</option>
+    </select>
+    <button class="go" id="applyPreset">Fill this layer</button>
+    <p class="help">QWERTY clears the layer. Dvorak and Colemak move the letters and expect a US computer layout. Swedish QWERTY clears the layer and sets the computer layout to Swedish.</p>
+    <h2>Timing</h2>
+    <label>Tap / hold threshold (ms)</label>
+    <input id="tap" type="number" min="50" max="1000" step="10" value="200">
+    <button class="go" id="saveTap">Save timing</button>
+    <button class="go" id="resetLayer">Reset this layer</button>
+    <button class="go" id="resetAll">Reset all layers</button>
+    <p class="help">Hold keeps a modifier or layer while the key is down. Toggle locks it until the next press. Tap/hold sends a key on a quick press and the modifier or layer if you hold it, or if you press another key while holding it.</p>
+  </aside>
+</main>
+<script>
+const FN = [41,58,59,60,61,62,63,64,65,66,67,68,69];
+const NAV = [73,74,75,76,77,78,80,81,82,79];
+const MODROW = [224,227,226,44,230,231,228];
+const DIGITS = [[53,1],[30,1],[31,1],[32,1],[33,1],[34,1],[35,1],[36,1],[37,1],[38,1],[39,1],[45,1],[46,1],[42,2]];
+const LETTERS = [[43,1.5],[20,1],[26,1],[8,1],[21,1],[23,1],[28,1],[24,1],[12,1],[18,1],[19,1],[47,1],[48,1]];
+const HOME = [[57,1.75],[4,1],[22,1],[7,1],[9,1],[10,1],[11,1],[13,1],[14,1],[15,1],[51,1],[52,1]];
+const ANSI_ROWS = [
+  DIGITS,
+  LETTERS.concat([[49,1.5]]),
+  HOME.concat([[40,2.25]]),
+  [[225,2.25],[29,1],[27,1],[6,1],[25,1],[5,1],[17,1],[16,1],[54,1],[55,1],[56,1],[229,2.75]]
+];
+const ISO_ROWS = [
+  DIGITS,
+  LETTERS.concat([[40,1.5,"enter"]]),
+  HOME.concat([[50,1]]),
+  [[225,1.25],[100,1],[29,1],[27,1],[6,1],[25,1],[5,1],[17,1],[16,1],[54,1],[55,1],[56,1],[229,2.75]]
+];
+const WIDE = {44:6};
+const NM = {41:"Esc",58:"F1",59:"F2",60:"F3",61:"F4",62:"F5",63:"F6",64:"F7",65:"F8",66:"F9",67:"F10",68:"F11",69:"F12",
+53:"`",45:"-",46:"=",42:"Bksp",43:"Tab",47:"[",48:"]",49:"\\",50:"#~",100:"<>",57:"Caps",51:";",52:"'",40:"Enter",
+54:",",55:".",56:"/",44:"Space",224:"LCtrl",225:"LShift",226:"LAlt",227:"LGui",228:"RCtrl",229:"RShift",230:"RAlt",231:"RGui",
+73:"Ins",74:"Home",75:"PgUp",76:"Del",77:"End",78:"PgDn",80:"Left",81:"Down",82:"Up",79:"Right",
+70:"PrtSc",71:"ScrLk",72:"Pause",101:"Menu"};
+const MODS = [[1,"LCtrl"],[2,"LShift"],[4,"LAlt"],[8,"LGui"],[16,"RCtrl"],[32,"RShift"],[64,"RAlt"],[128,"RGui"]];
+const TYPES = [[0,"Passthrough"],[1,"Send key"],[10,"Dead key"],[9,"Block"],[2,"Hold modifier"],[3,"Toggle modifier"],[4,"Hold layer"],[5,"Toggle layer"],[6,"Switch to layer"],[7,"Tap key / hold layer"],[8,"Tap key / hold modifier"]];
+const ACCENTS = ["´ acute","` grave","¨ diaeresis","^ circumflex","~ tilde"];
+const DEAD_OUT = ["á é í ó ú ý","à è ì ò ù","ä ë ï ö ü ÿ","â ê î ô û","ã ñ õ"];
+const COLEMAK = [[8,9],[21,19],[23,10],[28,13],[24,15],[12,24],[18,28],[19,51],[22,21],[7,22],[9,23],[10,7],[13,17],[14,8],[15,12],[51,18],[17,14]];
+const DVORAK = [[20,52],[26,54],[8,55],[21,19],[23,28],[28,9],[24,10],[12,6],[18,21],[19,15],[22,18],[7,8],[9,24],[10,12],[11,7],[13,11],[14,23],[15,17],[51,22],[29,51],[27,20],[6,13],[25,14],[5,27],[17,5],[16,16],[54,26],[55,25],[56,29]];
+let map = [];
+let host = 2;
+let shape = localStorage.getItem("s3-shape") === "ansi" ? "ansi" : "iso";
+let layerNames = [];
+try { layerNames = JSON.parse(localStorage.getItem("s3-layers") || "[]"); } catch (e) { layerNames = []; }
+const LAYERS = 8;
+let editLayer = 0;
+let liveLayer = 0;
+let sel = 41;
+let tap = 200;
+
+function letterAt(c) {
+  const us = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  if (c < 4 || c > 29) return "";
+  let ch = us[c-4];
+  if (host === 3 && ch === "Y") return "Z";
+  if (host === 3 && ch === "Z") return "Y";
+  return ch;
+}
+function name(c) {
+  if (host === 2) {
+    const se = {53:"§",45:"+",46:"´",47:"Å",48:"¨",51:"Ö",52:"Ä",50:"'",100:"<",54:",",55:".",56:"-"};
+    if (se[c]) return se[c];
+  }
+  if (host === 3) {
+    const de = {53:"^",45:"ß",46:"´",47:"Ü",48:"+",51:"Ö",52:"Ä",50:"#",100:"<",54:",",55:".",56:"-"};
+    if (de[c]) return de[c];
+  }
+  const letter = letterAt(c);
+  if (letter) return letter;
+  if (NM[c]) return NM[c];
+  if (c >= 30 && c <= 38) return String(c-29);
+  if (c === 39) return "0";
+  return "#"+c;
+}
+function act(layer, code) { return map[layer*256+code] || {t:0,a:0,b:0}; }
+function modName(mask) {
+  return MODS.filter(m => mask & m[0]).map(m => m[1]).join("+") || "none";
+}
+function summary(a, code) {
+  if (!a || a.t === 0) return "";
+  if (a.t === 1) return a.a === code ? "" : name(a.a);
+  if (a.t === 9) return "block";
+  if (a.t === 2) return "hold "+modName(a.a);
+  if (a.t === 3) return "lock "+modName(a.a);
+  if (a.t === 4) return "hold L"+a.a;
+  if (a.t === 5) return "tog L"+a.a;
+  if (a.t === 6) return "to L"+a.a;
+  if (a.t === 7) return name(a.b)+" / L"+a.a;
+  if (a.t === 8) return name(a.b)+" / "+modName(a.a);
+  if (a.t === 10) return (ACCENTS[a.a] || "dead").split(" ")[0];
+  return "";
+}
+function keyOptions(selected) {
+  const codes = [];
+  for (let c = 4; c <= 231; c++) {
+    if ((c > 69 && c < 73) || (c > 101 && c < 224)) continue;
+    codes.push(c);
+  }
+  return codes.map(c => `<option value="${c}"${c===selected?" selected":""}>${name(c)}</option>`).join("");
+}
+function modBoxes(mask) {
+  return `<div class="mods">`+MODS.map(m => `<label><input type="checkbox" data-mod="${m[0]}"${mask & m[0] ? " checked":""}> ${m[1]}</label>`).join("")+`</div>`;
+}
+function drawTabs() {
+  document.getElementById("tabs").innerHTML = Array.from({length:LAYERS}, (_,i) => i).map(i =>
+    `<button class="tab${i===editLayer?" on":""}${i===liveLayer?" live":""}" data-layer="${i}">${layerNames[i] || ("Layer "+i)}</button>`).join("");
+}
+function keyFace(c, extra) {
+  const a = act(editLayer, c);
+  const s = summary(a, c);
+  const cls = (c===sel?" sel":"")+(a.t===9?" block":"")+(a.t && !(a.t===1 && a.a===c)?" custom":"")+(extra||"");
+  return {cls, html: `<span>${name(c)}</span><small>${s}</small>`};
+}
+function flexRow(codes) {
+  return `<div class="row">`+codes.map(c => {
+    const face = keyFace(c);
+    return `<button class="key${face.cls}" data-code="${c}" style="flex:${WIDE[c]||1}">${face.html}</button>`;
+  }).join("")+`</div>`;
+}
+function drawBoard() {
+  const rows = shape === "ansi" ? ANSI_ROWS : ISO_ROWS;
+  const cells = [];
+  rows.forEach((items, i) => {
+    let col = 1;
+    items.forEach(([c, units, kind]) => {
+      const span = Math.round(units * 4);
+      const face = keyFace(c, kind === "enter" ? " enter-iso" : "");
+      const pos = kind === "enter"
+        ? `grid-column:${col} / span ${span};grid-row:${i+1} / span 2`
+        : `grid-column:${col} / span ${span};grid-row:${i+1}`;
+      cells.push(`<button class="key${face.cls}" data-code="${c}" style="${pos}">${face.html}</button>`);
+      col += span;
+    });
+  });
+  document.getElementById("board").innerHTML = flexRow(FN)+`<div class="alpha">`+cells.join("")+`</div>`+flexRow(MODROW)+flexRow(NAV);
+}
+function drawEdit() {
+  const a = act(editLayer, sel);
+  const showKey = a.t===1 || a.t===7 || a.t===8;
+  const showMod = a.t===2 || a.t===3 || a.t===8;
+  const showLayer = a.t===4 || a.t===5 || a.t===6 || a.t===7;
+  const showDead = a.t===10;
+  const keySel = a.t===1 ? a.a : a.b;
+  const accent = a.t===10 ? a.a : 0;
+  const deadNote = host === 0
+    ? "Plain US cannot compose these. Switch the computer layout to Swedish, German, or US International."
+    : "Press this, then a letter. The computer's layout builds the character. A following space types the accent by itself.";
+  document.getElementById("edit").innerHTML = `
+    <strong>${name(sel)}</strong> on ${layerNames[editLayer] || ("layer "+editLayer)}
+    <label>Action</label>
+    <select id="type">${TYPES.map(t => `<option value="${t[0]}"${t[0]===a.t?" selected":""}>${t[1]}</option>`).join("")}</select>
+    <div id="fKey" ${showKey?"":"hidden"}><label>Key</label><select id="key">${keyOptions(keySel||sel)}</select></div>
+    <div id="fMod" ${showMod?"":"hidden"}><label>Modifiers</label>${modBoxes(showMod?a.a:0)}</div>
+    <div id="fLayer" ${showLayer?"":"hidden"}><label>Layer</label>
+      <select id="layer">${Array.from({length:LAYERS}, (_,i) => i).map(i => `<option value="${i}"${i===a.a?" selected":""}>${layerNames[i] || ("Layer "+i)}</option>`).join("")}</select></div>
+    <div id="fDead" ${showDead?"":"hidden"}>
+      <label>Accent</label>
+      <select id="accent">${ACCENTS.map((n,i) => `<option value="${i}"${i===accent?" selected":""}>${n}</option>`).join("")}</select>
+      <p class="help">${deadNote}</p>
+      <div class="chips">${(DEAD_OUT[accent]||"").split(" ").map(ch => `<span>${ch}</span>`).join("")}</div>
+    </div>
+    <button class="go" id="save">Save key</button>`;
+}
+function wire() {
+  document.getElementById("tabs").onclick = e => {
+    const b = e.target.closest("[data-layer]");
+    if (!b) return;
+    editLayer = +b.dataset.layer;
+    const nameBox = document.getElementById("layerName");
+    if (nameBox) nameBox.value = layerNames[editLayer] || "";
+    draw();
+  };
+  document.getElementById("board").onclick = e => {
+    const b = e.target.closest("[data-code]");
+    if (!b) return;
+    sel = +b.dataset.code;
+    draw();
+  };
+  const type = document.getElementById("type");
+  if (type) type.onchange = () => {
+    const t = +type.value;
+    document.getElementById("fKey").hidden = !(t===1||t===7||t===8);
+    document.getElementById("fMod").hidden = !(t===2||t===3||t===8);
+    document.getElementById("fLayer").hidden = !(t===4||t===5||t===6||t===7);
+    document.getElementById("fDead").hidden = t!==10;
+  };
+  const accent = document.getElementById("accent");
+  if (accent) accent.onchange = () => {
+    const chips = document.querySelector("#fDead .chips");
+    if (chips) chips.innerHTML = (DEAD_OUT[+accent.value] || "").split(" ").map(ch => `<span>${ch}</span>`).join("");
+  };
+  const save = document.getElementById("save");
+  if (save) save.onclick = async () => {
+    const t = +document.getElementById("type").value;
+    let a = 0, b = 0;
+    if (t===1) a = +document.getElementById("key").value;
+    if (t===2||t===3||t===8) {
+      document.querySelectorAll("[data-mod]").forEach(el => { if (el.checked) a |= +el.dataset.mod; });
+    }
+    if (t===4||t===5||t===6||t===7) a = +document.getElementById("layer").value;
+    if (t===7||t===8) b = +document.getElementById("key").value;
+    if (t===10) a = +document.getElementById("accent").value;
+    await post("/api/key", {layer:editLayer, code:sel, t, a, b});
+    map[editLayer*256+sel] = {t, a, b};
+    draw();
+  };
+}
+function draw() { drawTabs(); drawBoard(); drawEdit(); wire(); }
+
+async function post(url, obj) {
+  await fetch(url, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(obj)});
+}
+async function loadMap() {
+  const r = await fetch("/api/map");
+  const j = await r.json();
+  tap = j.tap || 200;
+  host = (j.host === 0 || j.host === 1 || j.host === 2 || j.host === 3) ? j.host : 2;
+  document.getElementById("tap").value = tap;
+  const hostSel = document.getElementById("host");
+  if (hostSel && document.activeElement !== hostSel) hostSel.value = String(host);
+  const nameBox = document.getElementById("layerName");
+  if (nameBox && document.activeElement !== nameBox) nameBox.value = layerNames[editLayer] || "";
+  map = [];
+  for (let i = 0; i < j.map.length; i += 6) {
+    map.push({t: parseInt(j.map.substr(i,2),16), a: parseInt(j.map.substr(i+2,2),16), b: parseInt(j.map.substr(i+4,2),16)});
+  }
+  draw();
+}
+function pills(j) {
+  const one = (on, text) => `<span class="pill${on?" on":""}">${text}</span>`;
+  const mods = j.mods ? " mods "+j.mods.toString(16) : "";
+  document.getElementById("st").innerHTML =
+    one(j.kbd, j.kbd ? ("Keyboard "+(j.name||"")) : (j.sleep ? "Keyboard sleeping" : "No keyboard"))+" "+
+    one(j.usb, j.usb ? "USB cable connected" : "USB cable idle")+" "+
+    one(j.pc, j.pc ? "Computer on Bluetooth" : "Bluetooth waiting")+" "+
+    `<span class="pill">output ${j.out||"auto"}</span> `+
+    `<span class="pill">layer ${j.layer}${mods}</span>`+
+    (j.last ? ` <span class="meta">last ${name(j.last)}</span>` : "");
+}
+async function poll() {
+  try {
+    const s = await (await fetch("/api/status")).json();
+    liveLayer = s.layer|0;
+    pills(s);
+    const out = document.getElementById("out");
+    if (out && document.activeElement !== out && s.out) out.value = s.out;
+    const pass = document.getElementById("pass");
+    if (pass && document.activeElement !== pass && s.wifi && !pass.value) pass.value = s.wifi;
+    document.querySelectorAll(".tab").forEach(el => el.classList.toggle("live", +el.dataset.layer === liveLayer));
+    const d = await (await fetch("/api/devices")).json();
+    const box = document.getElementById("devs");
+    if (d.connected) {
+      box.innerHTML = `<div class="dev"><span>${d.name||"Keyboard"} connected</span><button class="mini" id="forget">Forget</button></div>`;
+      document.getElementById("forget").onclick = async () => { await post("/api/forget", {}); poll(); };
+    } else if (s.sleep) {
+      box.textContent = "Keyboard is sleeping. Press a key on it to wake it. That first press is not typed.";
+    } else if (s.kbd && s.name) {
+      box.textContent = s.name + " connected.";
+    } else if (!d.devices.length) {
+      box.textContent = "No BLE keyboard advertising. Put it in pairing mode.";
+    } else {
+      box.innerHTML = d.devices.map((dev,i) =>
+        `<div class="dev"><span>${dev.name||"(no name)"} <span class="meta">${dev.rssi} dBm</span></span><button class="mini" data-i="${i}">Connect</button></div>`).join("");
+      box.querySelectorAll("button").forEach(b => b.onclick = async () => {
+        const dev = d.devices[+b.dataset.i];
+        await post("/api/connect", {addr: dev.addr, type: dev.type});
+        b.textContent = "Waiting…";
+      });
+    }
+  } catch (e) {}
+}
+document.getElementById("scan").onclick = async () => {
+  document.getElementById("devs").textContent = "Scanning…";
+  await post("/api/scan", {});
+  setTimeout(poll, 2500);
+};
+document.getElementById("out").onchange = async () => {
+  await post("/api/output", {mode: document.getElementById("out").value});
+};
+document.getElementById("download").onclick = async () => {
+  const text = await (await fetch("/api/map")).text();
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], {type:"application/json"}));
+  a.download = "s3-key-bridge.json";
+  a.click();
+};
+document.getElementById("upload").onchange = async () => {
+  const file = document.getElementById("upload").files[0];
+  if (!file) return;
+  const r = await fetch("/api/map", {method:"POST", headers:{"Content-Type":"application/json"}, body: await file.text()});
+  if (!r.ok) { alert("That file is not a layout from this page."); return; }
+  loadMap();
+};
+document.getElementById("savePass").onclick = async () => {
+  const pass = document.getElementById("pass").value;
+  const r = await fetch("/api/wifi", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({pass})});
+  if (!r.ok) { alert("Use 8–32 letters, numbers, dots, underscores, or dashes."); return; }
+  alert("Password saved. Rejoin Wi-Fi S3-Key-Bridge with "+pass);
+};
+document.getElementById("saveTap").onclick = async () => {
+  await post("/api/settings", {tap: +document.getElementById("tap").value});
+};
+document.getElementById("host").onchange = async () => {
+  host = +document.getElementById("host").value;
+  await post("/api/settings", {host});
+  draw();
+};
+document.getElementById("layerName").onchange = () => {
+  layerNames[editLayer] = document.getElementById("layerName").value.trim();
+  localStorage.setItem("s3-layers", JSON.stringify(layerNames));
+  draw();
+};
+document.getElementById("applyPreset").onclick = async () => {
+  const which = document.getElementById("preset").value;
+  if (!which) return;
+  const base = editLayer * 256;
+  for (let i = 0; i < 256; i++) map[base+i] = {t:0, a:0, b:0};
+  const pairs = which === "colemak" ? COLEMAK : which === "dvorak" ? DVORAK : null;
+  if (pairs) pairs.forEach(([from, to]) => { map[base+from] = {t:1, a:to, b:0}; });
+  const titles = {qwerty:"US QWERTY", dvorak:"Dvorak", colemak:"Colemak", se:"Swedish"};
+  layerNames[editLayer] = titles[which];
+  localStorage.setItem("s3-layers", JSON.stringify(layerNames));
+  if (which === "se") {
+    host = 2;
+    document.getElementById("host").value = "2";
+    await post("/api/settings", {host});
+  }
+  const hex = map.map(a => [a.t, a.a, a.b].map(n => (n & 255).toString(16).padStart(2, "0")).join("")).join("");
+  const r = await fetch("/api/map", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({tap, host, map: hex})});
+  if (!r.ok) { alert("The layer was not saved."); return; }
+  document.getElementById("preset").value = "";
+  draw();
+};
+document.getElementById("resetLayer").onclick = async () => { await post("/api/reset", {layer: editLayer}); loadMap(); };
+document.getElementById("resetAll").onclick = async () => { await post("/api/reset", {layer: -1}); loadMap(); };
+document.getElementById("shape").value = shape;
+document.getElementById("shape").onchange = () => {
+  shape = document.getElementById("shape").value === "ansi" ? "ansi" : "iso";
+  localStorage.setItem("s3-shape", shape);
+  draw();
+};
+loadMap();
+setInterval(poll, 1000);
+poll();
+</script>
+</body>
+</html>

@@ -1,0 +1,106 @@
+diff --git a/components/bt/host/bluedroid/stack/l2cap/l2c_ble.c b/components/bt/host/bluedroid/stack/l2cap/l2c_ble.c
+index b10422a32..6b3fca30b 100644
+--- a/components/bt/host/bluedroid/stack/l2cap/l2c_ble.c
++++ b/components/bt/host/bluedroid/stack/l2cap/l2c_ble.c
+@@ -1245,11 +1245,9 @@ BOOLEAN l2cble_init_direct_conn (tL2C_LCB *p_lcb)
+         is_aux = true;
+     }
+ #else
+-    extern bool btm_ble_inter_get(void);
+-    if (btm_ble_inter_get() && (!is_aux)) {
+-        L2CAP_TRACE_WARNING("is_aux auto-set to true (BLE 5.0 API used)");
+-        is_aux = true;
+-    }
++    /* Leave a requested legacy connection on LE Create Connection.
++     * Forcing the extended command is rejected with Command Disallowed
++     * while this controller is already connected, which drops the other link. */
+ #endif
+ 
+     if (!is_aux) {
+diff --git a/components/esp_hid/src/ble_hidd.c b/components/esp_hid/src/ble_hidd.c
+index 21cd01fa6..e36abba9f 100644
+--- a/components/esp_hid/src/ble_hidd.c
++++ b/components/esp_hid/src/ble_hidd.c
+@@ -855,12 +855,16 @@ static esp_err_t esp_ble_hidd_dev_input_set(void *devp, size_t index, size_t id,
+     }
+ 
+     if ((p_rpt = get_report_by_id_and_type(dev, id, ESP_HID_REPORT_TYPE_INPUT)) != NULL) {
+-        esp_err_t err = esp_ble_gatts_send_indicate(dev->devices[index].hid_svc.gatt_if, dev->conn_id, p_rpt->handle, length, data, p_rpt->ccc.indicate_enable);
++        /* A notification has no confirm event. Waiting for one stalls the keys. */
++        bool confirm = p_rpt->ccc.indicate_enable && !p_rpt->ccc.notify_enable;
++        esp_err_t err = esp_ble_gatts_send_indicate(dev->devices[index].hid_svc.gatt_if, dev->conn_id, p_rpt->handle, length, data, confirm);
+         if (err != ESP_OK) {
+             ESP_LOGE(TAG, "Send Input Indicate Failed: %d", err);
+             return ESP_FAIL;
+         }
+-        WAIT_CB(dev);
++        if (confirm) {
++            WAIT_CB(dev);
++        }
+     } else {
+         ESP_LOGE(TAG, "Indicate Not Enabled: %d", 0);
+         return ESP_FAIL;
+diff --git a/components/esp_hid/src/ble_hidh.c b/components/esp_hid/src/ble_hidh.c
+index 90ae8cb14..9c537d4bc 100644
+--- a/components/esp_hid/src/ble_hidh.c
++++ b/components/esp_hid/src/ble_hidh.c
+@@ -324,12 +324,26 @@ static void attach_report_listeners(esp_gatt_if_t gattc_if, esp_hidh_dev_t *dev)
+         }
+     }
+ 
++    bool have_report_keyboard = false;
++    for (esp_hidh_dev_report_t *r = dev->reports; r; r = r->next) {
++        if (r->protocol_mode == ESP_HID_PROTOCOL_MODE_REPORT &&
++            r->report_type == ESP_HID_REPORT_TYPE_INPUT &&
++            r->usage == ESP_HID_USAGE_KEYBOARD) {
++            have_report_keyboard = true;
++            break;
++        }
++    }
++
+     while (report) {
+-        //subscribe to notifications
+-        if ((report->permissions & ESP_GATT_CHAR_PROP_BIT_NOTIFY) != 0 && report->protocol_mode == ESP_HID_PROTOCOL_MODE_REPORT) {
++        bool boot_keyboard = report->protocol_mode == ESP_HID_PROTOCOL_MODE_BOOT &&
++                             report->report_type == ESP_HID_REPORT_TYPE_INPUT &&
++                             report->usage == ESP_HID_USAGE_KEYBOARD &&
++                             !have_report_keyboard;
++        // Report-mode keys, or the boot keyboard when that is all the device offers.
++        if ((report->permissions & ESP_GATT_CHAR_PROP_BIT_NOTIFY) != 0 &&
++            (report->protocol_mode == ESP_HID_PROTOCOL_MODE_REPORT || boot_keyboard)) {
+             register_for_notify(gattc_if, dev->addr.bda, report->handle);
+             if (report->ccc_handle) {
+-                //Write CCC descr to enable notifications
+                 write_char_descr(gattc_if, dev->ble.conn_id, report->ccc_handle, 2, (uint8_t *)&ccc_data, ESP_GATT_WRITE_TYPE_NO_RSP, ESP_GATT_AUTH_REQ_NO_MITM);
+             }
+         }
+@@ -483,6 +497,11 @@ void esp_hidh_gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gatt
+             } else {
+                 report = esp_hidh_dev_get_report_by_handle(dev, p_data->notify.handle);
+                 if (report) {
++                    /* NKRO bitmap beside the 8-byte keyboard report. Queuing it
++                     * overflows the host and the 6-key report is what we forward. */
++                    if (report->usage == ESP_HID_USAGE_KEYBOARD && p_data->notify.value_len > 9) {
++                        break;
++                    }
+                     esp_hidh_event_data_t *p_param = NULL;
+                     size_t event_data_size = sizeof(esp_hidh_event_data_t);
+ 
+diff --git a/components/esp_hid/src/esp_hidh.c b/components/esp_hid/src/esp_hidh.c
+index 073ef6abf..e13f0b27f 100644
+--- a/components/esp_hid/src/esp_hidh.c
++++ b/components/esp_hid/src/esp_hidh.c
+@@ -110,9 +110,11 @@ esp_err_t esp_hidh_init(const esp_hidh_config_t *config)
+     TAILQ_INIT(&s_esp_hidh_devices);
+     s_event_callback = config->callback;
+     const esp_event_loop_args_t event_task_args = {
+-        .queue_size = 5,
++        /* A keyboard notifies on press and release, often twice. A queue of 5
++         * fills, the BT task blocks, and the controller drops key packets. */
++        .queue_size = 48,
+         .task_name = "esp_hidh_events",
+-        .task_priority = uxTaskPriorityGet(NULL),
++        .task_priority = 17,
+         .task_stack_size = config->event_stack_size > 0 ? config->event_stack_size : 4096,
+         .task_core_id = tskNO_AFFINITY
+     };
