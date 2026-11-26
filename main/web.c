@@ -156,20 +156,24 @@ static esp_err_t h_status(httpd_req_t *req)
 static esp_err_t h_map(httpd_req_t *req)
 {
     char *hex = malloc(KEYMAP_LAYERS * 256 * 6 + 8);
-    char *json = malloc(KEYMAP_LAYERS * 256 * 6 + 80);
-    if (!hex || !json) {
+    char *json = malloc(KEYMAP_LAYERS * 256 * 6 + 800);
+    char *mac = malloc(KEYMAP_MACROS * (1 + KEYMAP_MACRO_STEPS * 2) * 2 + 8);
+    if (!hex || !json || !mac) {
         free(hex);
         free(json);
+        free(mac);
         httpd_resp_set_status(req, "500 Internal Server Error");
         return httpd_resp_sendstr(req, "oom");
     }
     keymap_write_hex(hex, KEYMAP_LAYERS * 256 * 6 + 8);
-    snprintf(json, KEYMAP_LAYERS * 256 * 6 + 80, "{\"tap\":%u,\"host\":%u,\"map\":\"%s\"}",
-             keymap_taphold(), keymap_host(), hex);
+    keymap_write_macros(mac, KEYMAP_MACROS * (1 + KEYMAP_MACRO_STEPS * 2) * 2 + 8);
+    snprintf(json, KEYMAP_LAYERS * 256 * 6 + 800, "{\"tap\":%u,\"host\":%u,\"map\":\"%s\",\"mac\":\"%s\"}",
+             keymap_taphold(), keymap_host(), hex, mac);
     httpd_resp_set_type(req, "application/json");
     esp_err_t err = httpd_resp_sendstr(req, json);
     free(hex);
     free(json);
+    free(mac);
     return err;
 }
 
@@ -188,7 +192,7 @@ static esp_err_t h_devices(httpd_req_t *req)
 
 static esp_err_t h_key(httpd_req_t *req)
 {
-    char body[128];
+    char body[320];
     int layer = 0, code = 0, type = 0, arg = 0, arg2 = 0;
     if (read_body(req, body, sizeof(body)) != ESP_OK ||
         !jnum(body, "layer", &layer) || !jnum(body, "code", &code) || !jnum(body, "t", &type)) {
@@ -197,6 +201,32 @@ static esp_err_t h_key(httpd_req_t *req)
     }
     jnum(body, "a", &arg);
     jnum(body, "b", &arg2);
+    if (type == ACT_MACRO) {
+        uint8_t mods[KEYMAP_MACRO_STEPS];
+        uint8_t keys[KEYMAP_MACRO_STEPS];
+        int n = 0;
+        const char *p = strstr(body, "\"steps\":");
+        if (!p || !(p = strchr(p, '['))) {
+            httpd_resp_set_status(req, "400 Bad Request");
+            return httpd_resp_sendstr(req, "bad");
+        }
+        p++;
+        while (n < KEYMAP_MACRO_STEPS && (p = strchr(p, '[')) != NULL) {
+            int m = 0, k = 0;
+            if (sscanf(p, "[%d,%d]", &m, &k) != 2 || m < 0 || m > 255 || k <= 0 || k > 255) {
+                break;
+            }
+            mods[n] = (uint8_t)m;
+            keys[n] = (uint8_t)k;
+            n++;
+            p++;
+        }
+        if (n < 1 || !keymap_set_macro(layer, code, mods, keys, n)) {
+            httpd_resp_set_status(req, "400 Bad Request");
+            return httpd_resp_sendstr(req, "bad");
+        }
+        return httpd_resp_sendstr(req, "{\"ok\":true}");
+    }
     keymap_set(layer, code, (uint8_t)type, (uint8_t)arg, (uint8_t)arg2);
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
@@ -291,7 +321,7 @@ static esp_err_t h_forget(httpd_req_t *req)
 
 static esp_err_t h_map_post(httpd_req_t *req)
 {
-    if (req->content_len <= 0 || req->content_len > 20000) {
+    if (req->content_len <= 0 || req->content_len > 24000) {
         httpd_resp_set_status(req, "400 Bad Request");
         return httpd_resp_sendstr(req, "bad");
     }
@@ -317,6 +347,15 @@ static esp_err_t h_map_post(httpd_req_t *req)
     }
     if (ok && host >= 0 && host <= 3) {
         keymap_set_host((uint8_t)host);
+    }
+    const char *mac = strstr(body, "\"mac\":\"");
+    if (ok && mac) {
+        mac += 7;
+        char *mend = strchr(mac, '"');
+        if (mend) {
+            *mend = 0;
+            keymap_load_macros(mac);
+        }
     }
     free(body);
     if (!ok) {

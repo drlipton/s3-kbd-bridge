@@ -37,6 +37,7 @@ static uint8_t s_mod_count[8];
 static uint8_t s_locked_mods = 0;
 static uint8_t s_down_type[256];
 static uint8_t s_down_arg[256];
+static uint8_t s_down_mod[256];
 static struct {
     uint8_t phys;
     uint8_t out;
@@ -51,7 +52,19 @@ static uint8_t s_pulse_mods;
 static uint8_t s_after;
 static uint8_t s_dead = 0xff;
 static uint8_t s_dead_phys;
-static uint8_t s_host;
+static uint8_t s_host = 2;
+static uint8_t s_solo;
+typedef struct {
+    uint8_t n;
+    uint8_t mod[KEYMAP_MACRO_STEPS];
+    uint8_t key[KEYMAP_MACRO_STEPS];
+} macro_t;
+static macro_t s_macros[KEYMAP_MACROS];
+static uint8_t s_seq_mod[KEYMAP_MACRO_STEPS];
+static uint8_t s_seq_key[KEYMAP_MACRO_STEPS];
+static uint8_t s_seq_n;
+static uint8_t s_seq_i;
+static uint8_t s_seq_up;
 static uint32_t s_pulse_epoch;
 static bool s_stopping[6];
 static TaskHandle_t s_pulse_task;
@@ -144,7 +157,7 @@ static void remove_key(uint8_t phys)
 static void rebuild(void)
 {
     uint8_t report[8] = {0};
-    uint8_t mods = s_after ? 0 : mods_now();
+    uint8_t mods = (s_after || s_solo) ? 0 : mods_now();
     uint8_t keys[6] = {0};
     int n = 0;
 
@@ -154,7 +167,7 @@ static void rebuild(void)
     } else if (s_pulse && n < 6) {
         keys[n++] = s_pulse;
     }
-    if (s_after) {
+    if (s_after || s_solo) {
         report[0] = mods;
         memcpy(&report[2], keys, 6);
         if (s_emit) {
@@ -315,7 +328,23 @@ static void on_down(uint8_t code)
     s_down_arg[code] = a.arg;
     switch (a.type) {
     case ACT_KEY:
+        s_down_mod[code] = a.arg2;
+        if (a.arg2) {
+            add_mod(a.arg2);
+        }
         add_key(code, a.arg);
+        break;
+    case ACT_MACRO:
+        if (a.arg < KEYMAP_MACROS && s_macros[a.arg].n > 0 && s_macros[a.arg].n <= KEYMAP_MACRO_STEPS) {
+            macro_t *m = &s_macros[a.arg];
+            s_seq_n = m->n;
+            s_seq_i = 0;
+            s_seq_up = 0;
+            memcpy(s_seq_mod, m->mod, m->n);
+            memcpy(s_seq_key, m->key, m->n);
+            s_solo = 1;
+            schedule_pulse(m->mod[0], m->key[0]);
+        }
         break;
     case ACT_MOD_HOLD:
         add_mod(a.arg);
@@ -376,11 +405,16 @@ static void on_up(uint8_t code)
 
     uint8_t type = s_down_type[code];
     uint8_t arg = s_down_arg[code];
+    uint8_t held_mod = s_down_mod[code];
     s_down_type[code] = 0;
     s_down_arg[code] = 0;
+    s_down_mod[code] = 0;
     switch (type) {
     case ACT_KEY:
         remove_key(code);
+        if (held_mod) {
+            sub_mod(held_mod);
+        }
         break;
     case ACT_MOD_HOLD:
         sub_mod(arg);
@@ -427,7 +461,30 @@ static void pulse_task(void *arg)
             seen = mine;
             vTaskDelay(pdMS_TO_TICKS(20));
             xSemaphoreTake(s_lock, portMAX_DELAY);
-            if (s_pulse_epoch == seen) {
+            if (s_pulse_epoch == seen && s_seq_n) {
+                if (!s_seq_up) {
+                    s_pulse = 0;
+                    s_pulse_mods = 0;
+                    s_seq_up = 1;
+                    rebuild();
+                    s_pulse_epoch++;
+                    if (s_pulse_task) {
+                        xTaskNotifyGive(s_pulse_task);
+                    }
+                } else {
+                    s_seq_i++;
+                    s_seq_up = 0;
+                    if (s_seq_i < s_seq_n) {
+                        schedule_pulse(s_seq_mod[s_seq_i], s_seq_key[s_seq_i]);
+                    } else {
+                        s_seq_n = 0;
+                        s_solo = 0;
+                        s_pulse = 0;
+                        s_pulse_mods = 0;
+                        rebuild();
+                    }
+                }
+            } else if (s_pulse_epoch == seen) {
                 uint8_t follow = s_after;
                 s_after = 0;
                 s_pulse = 0;
@@ -439,13 +496,15 @@ static void pulse_task(void *arg)
                 } else if (follow) {
                     action_t out = lookup(follow);
                     uint8_t key = follow;
+                    uint8_t tap_mod = 0;
                     if (out.type == ACT_KEY) {
                         key = out.arg;
-                    } else if (out.type == ACT_NONE || out.type == ACT_DEAD) {
+                        tap_mod = out.arg2;
+                    } else if (out.type == ACT_NONE || out.type == ACT_DEAD || out.type == ACT_MACRO) {
                         key = 0;
                     }
                     if (key) {
-                        schedule_pulse(0, key);
+                        schedule_pulse(tap_mod, key);
                     } else {
                         rebuild();
                     }
@@ -470,6 +529,7 @@ static void save_nvs(void)
     }
     nvs_set_u16(h, "tap", s_tap_ms);
     nvs_set_u8(h, "host", s_host);
+    nvs_set_blob(h, "mac", s_macros, sizeof(s_macros));
     nvs_commit(h);
     nvs_close(h);
 }
@@ -497,6 +557,10 @@ static void load_nvs(void)
     uint8_t host = 0;
     if (nvs_get_u8(h, "host", &host) == ESP_OK && host <= 3) {
         s_host = host;
+    }
+    size_t msz = sizeof(s_macros);
+    if (nvs_get_blob(h, "mac", s_macros, &msz) != ESP_OK || msz != sizeof(s_macros)) {
+        memset(s_macros, 0, sizeof(s_macros));
     }
     nvs_close(h);
 }
@@ -592,7 +656,8 @@ void keymap_set(int layer, int code, uint8_t type, uint8_t arg, uint8_t arg2)
     if (layer < 0 || layer >= KEYMAP_LAYERS || code < 0 || code > 255) {
         return;
     }
-    if (type > ACT_DEAD || (type == ACT_DEAD && arg > 4)) {
+    if (type > ACT_MACRO || (type == ACT_DEAD && arg > 4) ||
+        (type == ACT_MACRO && arg >= KEYMAP_MACROS)) {
         return;
     }
     if ((type == ACT_LAYER_HOLD || type == ACT_LAYER_TOGGLE || type == ACT_LAYER_GOTO || type == ACT_TAP_LAYER) &&
@@ -624,12 +689,131 @@ void keymap_reset(int layer)
         s_pulse_mods = 0;
         s_after = 0;
         s_dead = 0xff;
+        s_seq_n = 0;
+        s_solo = 0;
+        memset(s_macros, 0, sizeof(s_macros));
+        memset(s_down_mod, 0, sizeof(s_down_mod));
     } else if (layer < KEYMAP_LAYERS) {
         memset(s_map[layer], 0, sizeof(s_map[layer]));
     }
     save_nvs();
     rebuild();
     xSemaphoreGive(s_lock);
+}
+
+static int hex_nibble(char c);
+
+bool keymap_set_macro(int layer, int code, const uint8_t *mod, const uint8_t *key, int n)
+{
+    if (layer < 0 || layer >= KEYMAP_LAYERS || code < 0 || code > 255 || !mod || !key ||
+        n < 1 || n > KEYMAP_MACRO_STEPS) {
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int slot = -1;
+    if (s_map[layer][code].type == ACT_MACRO && s_map[layer][code].arg < KEYMAP_MACROS) {
+        slot = s_map[layer][code].arg;
+    } else {
+        bool used[KEYMAP_MACROS] = {0};
+        for (int L = 0; L < KEYMAP_LAYERS; L++) {
+            for (int c = 0; c < 256; c++) {
+                if (s_map[L][c].type == ACT_MACRO && s_map[L][c].arg < KEYMAP_MACROS) {
+                    used[s_map[L][c].arg] = true;
+                }
+            }
+        }
+        for (int i = 0; i < KEYMAP_MACROS; i++) {
+            if (!used[i]) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot < 0) {
+        xSemaphoreGive(s_lock);
+        return false;
+    }
+    s_macros[slot].n = (uint8_t)n;
+    memcpy(s_macros[slot].mod, mod, (size_t)n);
+    memcpy(s_macros[slot].key, key, (size_t)n);
+    s_map[layer][code].type = ACT_MACRO;
+    s_map[layer][code].arg = (uint8_t)slot;
+    s_map[layer][code].arg2 = (uint8_t)n;
+    save_nvs();
+    xSemaphoreGive(s_lock);
+    return true;
+}
+
+void keymap_write_macros(char *dst, size_t n)
+{
+    static const char *H = "0123456789abcdef";
+    size_t need = KEYMAP_MACROS * (1 + KEYMAP_MACRO_STEPS * 2) * 2 + 1;
+    if (n < need) {
+        if (n) {
+            dst[0] = 0;
+        }
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    size_t o = 0;
+    for (int i = 0; i < KEYMAP_MACROS; i++) {
+        uint8_t bytes[1 + KEYMAP_MACRO_STEPS * 2] = {0};
+        uint8_t len = s_macros[i].n;
+        if (len > KEYMAP_MACRO_STEPS) {
+            len = 0;
+        }
+        bytes[0] = len;
+        for (int s = 0; s < len; s++) {
+            bytes[1 + s] = s_macros[i].mod[s];
+            bytes[1 + KEYMAP_MACRO_STEPS + s] = s_macros[i].key[s];
+        }
+        for (size_t b = 0; b < sizeof(bytes); b++) {
+            dst[o++] = H[bytes[b] >> 4];
+            dst[o++] = H[bytes[b] & 0x0f];
+        }
+    }
+    dst[o] = 0;
+    xSemaphoreGive(s_lock);
+}
+
+bool keymap_load_macros(const char *hex)
+{
+    const size_t each = (1 + KEYMAP_MACRO_STEPS * 2) * 2;
+    const size_t full = KEYMAP_MACROS * each;
+    if (!hex || strlen(hex) != full) {
+        return false;
+    }
+    macro_t fresh[KEYMAP_MACROS];
+    memset(fresh, 0, sizeof(fresh));
+    for (int i = 0; i < KEYMAP_MACROS; i++) {
+        const char *p = hex + (size_t)i * each;
+        int n0 = hex_nibble(p[0]);
+        int n1 = hex_nibble(p[1]);
+        if (n0 < 0 || n1 < 0) {
+            return false;
+        }
+        int len = (n0 << 4) | n1;
+        if (len > KEYMAP_MACRO_STEPS) {
+            return false;
+        }
+        fresh[i].n = (uint8_t)len;
+        for (int s = 0; s < KEYMAP_MACRO_STEPS; s++) {
+            int a = hex_nibble(p[2 + s * 2]);
+            int b = hex_nibble(p[3 + s * 2]);
+            int c = hex_nibble(p[2 + KEYMAP_MACRO_STEPS * 2 + s * 2]);
+            int d = hex_nibble(p[3 + KEYMAP_MACRO_STEPS * 2 + s * 2]);
+            if (a < 0 || b < 0 || c < 0 || d < 0) {
+                return false;
+            }
+            fresh[i].mod[s] = (uint8_t)((a << 4) | b);
+            fresh[i].key[s] = (uint8_t)((c << 4) | d);
+        }
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    memcpy(s_macros, fresh, sizeof(s_macros));
+    save_nvs();
+    xSemaphoreGive(s_lock);
+    return true;
 }
 
 void keymap_set_host(uint8_t host)
@@ -706,7 +890,8 @@ bool keymap_load_hex(const char *hex, int tap)
         fresh[i].type = (uint8_t)((n0 << 4) | n1);
         fresh[i].arg = (uint8_t)((n2 << 4) | n3);
         fresh[i].arg2 = (uint8_t)((n4 << 4) | n5);
-        if (fresh[i].type > ACT_DEAD || (fresh[i].type == ACT_DEAD && fresh[i].arg > 4)) {
+        if (fresh[i].type > ACT_MACRO || (fresh[i].type == ACT_DEAD && fresh[i].arg > 4) ||
+            (fresh[i].type == ACT_MACRO && fresh[i].arg >= KEYMAP_MACROS)) {
             free(fresh);
             return false;
         }
